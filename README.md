@@ -1,17 +1,18 @@
 # LinkedinDriven
 
-CLI interna em Python para automatizar a criação de posts técnicos no LinkedIn a partir de repositórios do GitHub.
-
-Dado um repositório (`usuario/nome-do-repo`), a ferramenta coleta metadados e `README.md` via GitHub API, captura uma screenshot da aplicação em produção via Playwright (ou sobe um servidor `localhost` como fallback), gera o texto do post com foco em engenharia via Gemini (com fallback automático para Groq) e dispara o payload para um Webhook (Make.com).
+CLI interna em Python para automatizar a criação de conteúdo técnico para **LinkedIn** e **Upwork Portfolio** a partir de repositórios do GitHub.
 
 ## Fluxo de Execução
 
-1. **GitHub (`services/github.py`)**: busca o campo `homepage` e decodifica o `README.md` via GitHub REST API.
-2. **Captura de Tela (`services/browser.py` + `services/local_server.py`)**:
-   - Se `homepage` estiver preenchida, acessa a URL em Chromium headless (`1920x1080`, aguardando `networkidle`) e salva `assets/screenshot.png`.
-   - Se `homepage` estiver vazia, clona o repositório temporariamente (ou usa `--local-dir`), detecta o comando local (Node/Django/HTML estático) ou usa `--local-cmd`/`--local-url`, aguarda o servidor responder em `localhost`, captura a tela e encerra o processo local.
-3. **LLM (`services/llm.py`)**: envia o `README.md` para o Gemini (`gemini-3.8-flash` via `google-genai`) usando Groq (`openai/gpt-oss-120b`) como fallback automático, gerando apenas o texto final do post.
-4. **Output & Webhook (`services/webhook.py`)**: salva o texto em `assets/post.txt` e envia `POST` JSON com o texto e a imagem em Base64 para `WEBHOOK_URL`.
+1. **GitHub (`services/github.py`)**: busca metadados (`homepage`, `description`, `language`, `topics`, visibilidade) e decodifica o `README.md` via GitHub REST API.
+2. **Captura Visual (`services/browser.py` + `services/local_server.py`)**:
+   - Se `homepage` estiver preenchida, abre a URL em Chromium headless (`1920x1080`, `networkidle`) e salva `assets/screenshot.png`.
+   - Se `homepage` estiver vazia, tenta subir o projeto em `localhost` (autodetecta Node/Django/Streamlit/HTML estático ou executa `--local-cmd`).
+   - Se o repositório for backend/CLI/Data Engineering sem servidor web local, captura automaticamente screenshots do GitHub (se público) e renderiza uma capa executiva de **Case Study (1920x1080)** via Playwright.
+3. **LinkedIn (`services/llm.py` + `services/webhook.py`)**: gera o post focado em engenharia via Gemini (`gemini-3.8-flash`) com fallback para Groq (`openai/gpt-oss-120b`), salva em `assets/post.txt` e envia `POST` JSON com a imagem em Base64 para `WEBHOOK_URL`.
+4. **Upwork (`services/upwork.py`)**: gera um pacote pronto em `assets/upwork/` contendo:
+   - `upwork_project.txt`: guia completo em inglês com todas as seções de Portfolio Project do Upwork (Title, Role, Skills, Overview, Challenge, Solution, Deliverables, Tech Stack, Business Impact e Captions).
+   - Imagens `1920x1080` salvas pelo Playwright (`01_case_study_cover.png`, `02_live_application.png` ou `02_github_overview.png` + `03_github_readme.png`).
 
 ## Stack
 
@@ -21,23 +22,6 @@ Dado um repositório (`usuario/nome-do-repo`), a ferramenta coleta metadados e `
 - `google-genai` (`gemini-3.8-flash`)
 - `groq` (`openai/gpt-oss-120b`)
 - `python-dotenv`
-
-## Estrutura
-
-```text
-LinkedinDriven/
-├── services/
-│   ├── __init__.py
-│   ├── browser.py
-│   ├── github.py
-│   ├── llm.py
-│   ├── local_server.py
-│   └── webhook.py
-├── main.py
-├── requirements.txt
-├── .env.example
-└── .gitignore
-```
 
 ## Setup
 
@@ -61,21 +45,15 @@ WEBHOOK_URL=https://hook.us1.make.com/...
 ## Uso
 
 ```powershell
-# Fluxo padrão (usa homepage do GitHub ou fallback localhost automático)
-python main.py --repo usuario/nome-do-repo
+# Gera LinkedIn + Upwork (padrão: --target all)
+.\.venv\Scripts\python.exe main.py --repo usuario/nome-do-repo
+
+# Gera apenas os assets e texto do Upwork (não dispara o Webhook do LinkedIn)
+.\.venv\Scripts\python.exe main.py --repo joaosens/DataforgeEndToEnd --target upwork
+
+# Gera apenas LinkedIn
+.\.venv\Scripts\python.exe main.py --repo usuario/nome-do-repo --target linkedin
 
 # Fallback localhost com comando/URL/diretório explícitos
-python main.py --repo usuario/nome-do-repo --local-cmd "uvicorn app:app --port 8000" --local-url "http://127.0.0.1:8000" --local-dir C:\caminho\do\projeto
-```
-
-## Payload enviado ao Webhook
-
-```json
-{
-  "repo": "usuario/nome-do-repo",
-  "homepage": "https://app.exemplo.com",
-  "post": "Texto final gerado...",
-  "image_base64": "...",
-  "image_filename": "screenshot.png"
-}
+.\.venv\Scripts\python.exe main.py --repo usuario/nome-do-repo --local-cmd "uvicorn app:app --port 8000" --local-url "http://127.0.0.1:8000" --local-dir C:\caminho\do\projeto
 ```

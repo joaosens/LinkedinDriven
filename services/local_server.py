@@ -25,6 +25,10 @@ class LocalServerError(RuntimeError):
     """Erro ao preparar ou subir o servidor localhost de fallback."""
 
 
+class NoLocalWebServerDetected(LocalServerError):
+    """Projeto não possui servidor web local detectável automaticamente."""
+
+
 def _sanitize_error(message: str, token: str) -> str:
     if token:
         return message.replace(token, "***")
@@ -123,9 +127,19 @@ def _detect_command_and_url(project_dir: Path) -> tuple[str, str]:
     if (project_dir / "public" / "index.html").exists():
         return "python -m http.server 8000 --directory public", "http://127.0.0.1:8000"
 
-    raise LocalServerError(
-        "Não foi possível detectar automaticamente como subir o projeto em localhost. "
-        "Informe '--local-cmd' (e opcionalmente '--local-url')."
+    req_path = project_dir / "requirements.txt"
+    if req_path.exists():
+        reqs = req_path.read_text(encoding="utf-8", errors="ignore").lower()
+        if "streamlit" in reqs:
+            for candidate in ("app.py", "main.py", "streamlit_app.py", "src/app.py"):
+                if (project_dir / candidate).exists():
+                    return (
+                        f"streamlit run {candidate} --server.headless true --server.port 8501",
+                        "http://127.0.0.1:8501",
+                    )
+
+    raise NoLocalWebServerDetected(
+        "Não foi possível detectar automaticamente um servidor web local neste repositório."
     )
 
 

@@ -19,7 +19,12 @@ class GitHubError(RuntimeError):
 @dataclass(frozen=True)
 class RepoDetails:
     full_name: str
+    description: str
     homepage: str | None
+    html_url: str
+    language: str | None
+    topics: tuple[str, ...]
+    is_private: bool
     readme: str
 
 
@@ -99,13 +104,25 @@ def fetch_repo_details(repo_slug: str, token: str) -> RepoDetails:
     if not readme_text.strip():
         raise GitHubError(f"O README.md de '{owner}/{repo}' está vazio.")
 
+    full_name = repo_payload.get("full_name", f"{owner}/{repo}")
+    html_url = repo_payload.get("html_url", f"https://github.com/{owner}/{repo}")
+    description = (repo_payload.get("description") or "").strip()
+    language = repo_payload.get("language")
+    topics = tuple(repo_payload.get("topics") or ())
+    is_private = bool(repo_payload.get("private", False))
+
     logger.info(
         "Homepage: %s | README: %d caracteres.",
-        homepage or "não informada (usará fallback localhost)",
+        homepage or "não informada (tentará fallback localhost / visual)",
         len(readme_text),
     )
     return RepoDetails(
-        full_name=repo_payload.get("full_name", f"{owner}/{repo}"),
+        full_name=full_name,
+        description=description,
         homepage=homepage,
+        html_url=html_url,
+        language=language,
+        topics=topics,
+        is_private=is_private,
         readme=readme_text,
     )
