@@ -15,9 +15,11 @@ from services.browser import (
     capture_github_showcase,
     capture_screenshot,
     render_case_study_cover,
+    render_linkedin_typographic_post,
 )
 from services.github import GitHubError, RepoDetails, fetch_repo_details
 from services.llm import (
+    LinkedInPostBundle,
     LLMError,
     generate_linkedin_post,
     generate_upwork_project,
@@ -31,14 +33,15 @@ from services.upwork import save_upwork_project_guide
 from services.webhook import WebhookError, save_local_post, send_to_webhook
 
 ASSETS_DIR = Path("assets")
+BACKGROUNDS_DIR = Path("backgrounds")
 SCREENSHOT_PATH = ASSETS_DIR / "screenshot.png"
 POST_PATH = ASSETS_DIR / "post.txt"
+IMAGE_PROMPT_PATH = ASSETS_DIR / "image_prompt.txt"
+LINKEDIN_POST_IMAGE_PATH = ASSETS_DIR / "linkedin_post_1x1.png"
 
 UPWORK_DIR = ASSETS_DIR / "upwork"
 UPWORK_COVER_PATH = UPWORK_DIR / "01_case_study_cover.png"
 UPWORK_LIVE_PATH = UPWORK_DIR / "02_live_application.png"
-UPWORK_GH_OVERVIEW_PATH = UPWORK_DIR / "02_github_overview.png"
-UPWORK_GH_README_PATH = UPWORK_DIR / "03_github_readme.png"
 UPWORK_GUIDE_PATH = UPWORK_DIR / "upwork_project.txt"
 
 
@@ -161,11 +164,98 @@ def _capture_live_or_local(
         return False
 
 
+def _resolve_background_image(raw_input: str) -> Path | None:
+    """Resolve caminho completo ou nome de arquivo dentro da pasta backgrounds/."""
+    cleaned = raw_input.strip().strip('"').strip("'").strip()
+    if not cleaned:
+        return None
+
+    direct = Path(cleaned)
+    if direct.is_file():
+        return direct
+
+    in_backgrounds = BACKGROUNDS_DIR / cleaned
+    if in_backgrounds.is_file():
+        return in_backgrounds
+
+    return None
+
+
+def _prompt_linkedin_image_and_template(
+    bundle: LinkedInPostBundle,
+    repo: RepoDetails,
+    fallback_path: Path | None,
+) -> Path:
+    """Exibe o prompt de imagem da LLM, recebe a imagem da pasta backgrounds/ e aplica template opcional."""
+    BACKGROUNDS_DIR.mkdir(parents=True, exist_ok=True)
+
+    separator = "=" * 72
+    print(f"\n{separator}")
+    print("PROMPT DE IMAGEM 1:1 GERADO PELA LLM (ESTILO CARTUNIZADO + ASSETS 3D)")
+    print(separator)
+    print(bundle.image_prompt)
+    print(separator)
+    print(f"Prompt também salvo em: {IMAGE_PROMPT_PATH.as_posix()}")
+    print(f"Coloque a imagem gerada na pasta: {BACKGROUNDS_DIR.resolve()}")
+
+    chosen_image: Path | None = None
+    while chosen_image is None:
+        prompt_msg = (
+            f"\nInforme o arquivo em '{BACKGROUNDS_DIR}/' ou o caminho completo da imagem"
+            + (" (Enter usa fallback): " if fallback_path is not None else ": ")
+        )
+        try:
+            raw_path = input(prompt_msg)
+        except EOFError as exc:
+            if fallback_path is not None and fallback_path.is_file():
+                chosen_image = fallback_path
+                break
+            raise ConfigError("Entrada interativa encerrada sem informar a imagem do LinkedIn.") from exc
+
+        if not raw_path.strip():
+            if fallback_path is not None and fallback_path.is_file():
+                chosen_image = fallback_path
+                break
+            print("Nenhuma imagem informada. Informe o nome do arquivo em backgrounds/ ou o caminho completo.")
+            continue
+
+        resolved = _resolve_background_image(raw_path)
+        if resolved is not None:
+            chosen_image = resolved
+            break
+
+        print(
+            f"Arquivo não encontrado em '{raw_path.strip()}' nem em '{BACKGROUNDS_DIR / raw_path.strip()}'. "
+            "Tente novamente."
+        )
+
+    try:
+        apply_template = input(
+            "Aplicar template tipográfico 1:1 por cima da imagem? (s/N - Enter para NÃO aplicar): "
+        ).strip().lower()
+    except EOFError:
+        apply_template = ""
+
+    if apply_template in ("s", "sim", "y", "yes", "1"):
+        return render_linkedin_typographic_post(
+            background_path=chosen_image,
+            output_path=LINKEDIN_POST_IMAGE_PATH,
+            repo_name=repo.full_name,
+            eyebrow=bundle.template_eyebrow,
+            headline=bundle.template_headline,
+            subheadline=bundle.template_subheadline,
+            tags=bundle.template_tags,
+        )
+
+    logger.info("Template tipográfico não aplicado. Enviando imagem original: %s", chosen_image)
+    return chosen_image
+
+
 def _run_upwork_pipeline(
     repo: RepoDetails,
     settings: Settings,
     has_live_app_shot: bool,
-    github_shots: tuple[Path, Path] | None,
+    github_shots: tuple[Path, list[Path]] | None,
 ) -> Path:
     upwork_copy = generate_upwork_project(
         repo_name=repo.full_name,
@@ -202,7 +292,7 @@ def _run_upwork_pipeline(
             )
         )
     elif github_shots is not None:
-        overview_path, readme_path = github_shots
+        overview_path, readme_paths = github_shots
         saved_images.append(
             (
                 "GitHub Repository Overview (1920x1080)",
@@ -210,13 +300,18 @@ def _run_upwork_pipeline(
                 upwork_copy.image_captions["primary_visual"],
             )
         )
-        saved_images.append(
-            (
-                "Architecture & Documentation Preview (1920x1080)",
-                readme_path,
-                upwork_copy.image_captions["secondary_visual"],
+        total_parts = len(readme_paths)
+        for idx, readme_path in enumerate(readme_paths, start=1):
+            caption = upwork_copy.image_captions["secondary_visual"]
+            if total_parts > 1:
+                caption = f"{caption} (Part {idx}/{total_parts})"
+            saved_images.append(
+                (
+                    f"GitHub README & Documentation - Part {idx}/{total_parts} (1920x1080)",
+                    readme_path,
+                    caption,
+                )
             )
-        )
 
     save_upwork_project_guide(
         copy=upwork_copy,
@@ -247,12 +342,11 @@ def main() -> int:
             logger=logger,
         )
 
-        github_shots: tuple[Path, Path] | None = None
-        if not has_live_app_shot and not repo.is_private:
+        github_shots: tuple[Path, list[Path]] | None = None
+        if include_upwork and not has_live_app_shot and not repo.is_private:
             github_shots = capture_github_showcase(
                 repo.html_url,
-                overview_path=UPWORK_GH_OVERVIEW_PATH,
-                readme_path=UPWORK_GH_README_PATH,
+                output_dir=UPWORK_DIR,
             )
 
         cover_path: Path | None = None
@@ -265,43 +359,41 @@ def main() -> int:
             )
 
         if include_linkedin:
-            if not has_live_app_shot:
-                fallback_image = cover_path
-                if fallback_image is None:
-                    fallback_image = (
-                        github_shots[0]
-                        if github_shots is not None
-                        else render_case_study_cover(
-                            output_path=SCREENSHOT_PATH,
-                            repo_name=repo.full_name,
-                            headline=repo.full_name,
-                            subheadline=repo.description or "Engineering project showcase",
-                            stack=[repo.language] if repo.language else ["Software Engineering"],
-                            highlights=list(repo.topics[:4]),
-                            repo_url=repo.html_url,
-                        )
-                    )
-                if fallback_image != SCREENSHOT_PATH:
-                    SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(fallback_image, SCREENSHOT_PATH)
-
-            post_text = generate_linkedin_post(
+            linkedin_bundle = generate_linkedin_post(
                 repo_name=repo.full_name,
                 homepage=repo.homepage,
                 readme=repo.readme,
                 repo_url=repo.html_url,
+                language=repo.language,
+                description=repo.description,
                 gemini_api_key=settings.gemini_api_key,
                 groq_api_key=settings.groq_api_key,
             )
-            save_local_post(post_text, POST_PATH)
+            save_local_post(linkedin_bundle.post_text, POST_PATH)
+            IMAGE_PROMPT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            IMAGE_PROMPT_PATH.write_text(linkedin_bundle.image_prompt, encoding="utf-8")
+
+            fallback_image: Path | None = None
+            if has_live_app_shot and SCREENSHOT_PATH.exists():
+                fallback_image = SCREENSHOT_PATH
+            elif cover_path is not None and cover_path.exists():
+                fallback_image = cover_path
+            elif github_shots is not None and github_shots[0].exists():
+                fallback_image = github_shots[0]
+
+            final_linkedin_image = _prompt_linkedin_image_and_template(
+                bundle=linkedin_bundle,
+                repo=repo,
+                fallback_path=fallback_image,
+            )
 
             assert settings.webhook_url is not None
             send_to_webhook(
                 webhook_url=settings.webhook_url,
                 repo_name=repo.full_name,
                 homepage=repo.homepage,
-                post_text=post_text,
-                screenshot_path=SCREENSHOT_PATH,
+                post_text=linkedin_bundle.post_text,
+                screenshot_path=final_linkedin_image,
             )
     except (
         ConfigError,

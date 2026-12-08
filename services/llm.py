@@ -15,17 +15,46 @@ GEMINI_MODEL = "gemini-3.8-flash"
 GROQ_MODEL = "openai/gpt-oss-120b"
 MAX_README_CHARS = 30000
 
-LINKEDIN_SYSTEM_PROMPT = """Você é um Engenheiro de Software Sênior escrevendo um post no LinkedIn para outros engenheiros e líderes técnicos.
+IMAGE_PROMPT_STYLE_NOTE = (
+    "Stylized 3D-assisted cartoon illustration (1:1 square composition) with clean "
+    "storytelling and tactile 3D geometric objects/assets representing the engineering "
+    "concept from the post."
+)
+IMAGE_PROMPT_QUALITY = (
+    "Quality: Extremely polished professional illustration, Rich visual storytelling, "
+    "Consistent cartoon character and object design, High-quality 3D geometric details, "
+    "Beautiful lighting and shadows, Sophisticated material rendering, Clean visual "
+    "hierarchy, Carefully balanced visual density."
+)
+IMAGE_PROMPT_CONSTRAINTS = (
+    "Constraints: No photorealism, No generic corporate stock illustration, "
+    "No childish cartoon aesthetics, No excessive gradients, No random floating "
+    "technology logos, No illegible pseudo-code, No overly complex architecture diagram, "
+    "No visual clutter, No unnecessary human characters, No futuristic cyberpunk aesthetic."
+)
 
-Com base no README fornecido, redija um post direto, pragmático e focado em engenharia.
+LINKEDIN_SYSTEM_PROMPT = f"""Você é um Engenheiro de Software Sênior escrevendo um post no LinkedIn para outros engenheiros e líderes técnicos.
 
-Regras obrigatórias:
-- Deixe claro qual problema real o projeto resolve e o impacto técnico da solução.
-- Destaque a stack tecnológica e as escolhas de arquitetura presentes no README.
-- Mantenha tom sênior, objetivo e sem clichês de marketing, frases vazias ou excesso de emojis.
-- Use parágrafos curtos para boa leitura no feed do LinkedIn e no máximo 3 a 5 hashtags técnicas no final.
-- Inclua a URL completa do repositório no final do post, imediatamente ANTES das hashtags (sem formatação markdown de link).
-- Responda APENAS com o texto final do post pronto para publicação, sem preâmbulos, comentários extras ou cercas de markdown."""
+Com base no README fornecido, redija um post direto, pragmático e focado em engenharia, além do prompt de imagem 1:1 correspondente à copy e metadados curtos para um template tipográfico 1:1.
+
+Retorne APENAS um objeto JSON válido com exatamente estas chaves:
+- "post": Texto final do post do LinkedIn pronto para publicação, seguindo estas regras:
+  - Deixe claro qual problema real o projeto resolve e o impacto técnico da solução.
+  - Destaque a stack tecnológica e as escolhas de arquitetura presentes no README.
+  - Mantenha tom sênior, objetivo e sem clichês de marketing, frases vazias ou excesso de emojis.
+  - Use parágrafos curtos para boa leitura no feed do LinkedIn e no máximo 3 a 5 hashtags técnicas no final.
+  - NÃO use caracteres especiais de destaque ou formatação markdown no texto da copy (sem asteriscos `*` ou `**` para negrito/itálico/listas, sem crases `` ` ``, sem underscores `_` de ênfase e sem `#` de título); escreva em texto puro (apenas as hashtags técnicas no final).
+  - Inclua a URL completa do repositório no final do post, imediatamente ANTES das hashtags (sem formatação markdown de link).
+- "image_prompt": Prompt detalhado em INGLÊS para geração de imagem 1:1 diretamente alinhada à narrativa do post.
+  - Estilo obrigatório: {IMAGE_PROMPT_STYLE_NOTE}
+  - Descreva uma cena clara, coesa e com poucos elementos bem compostos (cartunizada com alguns objetos/assets em 3D que simbolizem o sistema/pipeline do post), evitando texto na imagem.
+  - Inclua obrigatoriamente ao final do prompt estes dois blocos exatos, sem alterar nenhuma palavra:
+    {IMAGE_PROMPT_QUALITY}
+    {IMAGE_PROMPT_CONSTRAINTS}
+- "template_eyebrow": Rótulo curto em caixa alta para o topo do card 1:1 (máximo 28 caracteres, ex: "ENGENHARIA DE DADOS").
+- "template_headline": Manchete tipográfica forte de 4 a 8 palavras (máximo 64 caracteres, no mesmo idioma da copy).
+- "template_subheadline": Subtítulo curto de 1 frase objetiva (máximo 110 caracteres).
+- "template_tags": Array com 3 a 4 tecnologias principais do projeto (strings curtas)."""
 
 UPWORK_SYSTEM_PROMPT = """You are a Top-Rated Senior Software & Data Solutions Architect preparing an Upwork Portfolio Project to win high-value freelance clients.
 
@@ -49,6 +78,16 @@ Return ONLY a valid JSON object with these exact keys:
 
 class LLMError(RuntimeError):
     """Erro ao gerar conteúdo via Gemini e fallback Groq."""
+
+
+@dataclass(frozen=True)
+class LinkedInPostBundle:
+    post_text: str
+    image_prompt: str
+    template_eyebrow: str
+    template_headline: str
+    template_subheadline: str
+    template_tags: list[str]
 
 
 @dataclass(frozen=True)
@@ -154,7 +193,7 @@ def _call_llm(
     raise LLMError("Falha ao gerar conteúdo via LLM. " + " | ".join(errors))
 
 
-def _extract_json_object(raw_text: str) -> dict:
+def _extract_json_object(raw_text: str, context_label: str = "conteúdo") -> dict:
     cleaned = raw_text.strip()
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
     if fenced:
@@ -168,11 +207,35 @@ def _extract_json_object(raw_text: str) -> dict:
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError as exc:
-        raise LLMError(f"LLM não retornou JSON válido para o projeto Upwork: {exc}") from exc
+        raise LLMError(f"LLM não retornou JSON válido para {context_label}: {exc}") from exc
 
     if not isinstance(data, dict):
-        raise LLMError("Resposta JSON para o projeto Upwork não é um objeto.")
+        raise LLMError(f"Resposta JSON para {context_label} não é um objeto.")
     return data
+
+
+def _ensure_image_prompt_requirements(prompt: str) -> str:
+    """Garante que os blocos exatos de Quality e Constraints estejam no prompt de imagem."""
+    cleaned = prompt.strip()
+    if IMAGE_PROMPT_QUALITY not in cleaned:
+        cleaned = re.sub(
+            r"(?im)^quality\s*:.*$",
+            "",
+            cleaned,
+        ).strip()
+    if IMAGE_PROMPT_CONSTRAINTS not in cleaned:
+        cleaned = re.sub(
+            r"(?im)^constraints\s*:.*$",
+            "",
+            cleaned,
+        ).strip()
+
+    parts = [cleaned] if cleaned else [IMAGE_PROMPT_STYLE_NOTE]
+    if IMAGE_PROMPT_QUALITY not in cleaned:
+        parts.append(IMAGE_PROMPT_QUALITY)
+    if IMAGE_PROMPT_CONSTRAINTS not in cleaned:
+        parts.append(IMAGE_PROMPT_CONSTRAINTS)
+    return "\n\n".join(part for part in parts if part)
 
 
 def _as_str_list(value: object, fallback: list[str]) -> list[str]:
@@ -223,20 +286,56 @@ def generate_linkedin_post(
     homepage: str | None,
     readme: str,
     repo_url: str | None = None,
+    language: str | None = None,
+    description: str = "",
     gemini_api_key: str | None = None,
     groq_api_key: str | None = None,
-) -> str:
-    """Gera o texto do post no LinkedIn usando Gemini como primário e Groq como fallback."""
-    logger.info("Gerando copy para LinkedIn...")
+) -> LinkedInPostBundle:
+    """Gera copy do LinkedIn, prompt de imagem 1:1 (cartunizado + assets 3D) e metadados do template."""
+    logger.info("Gerando copy, prompt de imagem 1:1 e metadados tipográficos para LinkedIn...")
     resolved_repo_url = (repo_url or f"https://github.com/{repo_name}").strip()
     user_prompt = _build_user_prompt(repo_name, homepage, readme, repo_url=resolved_repo_url)
-    raw_post = _call_llm(
+    raw_response = _call_llm(
         system_prompt=LINKEDIN_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         gemini_api_key=gemini_api_key,
         groq_api_key=groq_api_key,
     )
-    return _ensure_repo_link_before_hashtags(raw_post, resolved_repo_url)
+    data = _extract_json_object(raw_response, context_label="o post do LinkedIn")
+
+    raw_post = str(data.get("post") or "").strip()
+    if not raw_post:
+        raise LLMError("LLM retornou campo 'post' vazio para o LinkedIn.")
+    post_text = _ensure_repo_link_before_hashtags(raw_post, resolved_repo_url)
+
+    raw_image_prompt = str(data.get("image_prompt") or "").strip()
+    if not raw_image_prompt:
+        raw_image_prompt = (
+            f"1:1 square stylized cartoon illustration with tactile 3D geometric assets "
+            f"representing the software architecture of {repo_name}: clean modular nodes, "
+            f"flowing data blocks, and subtle studio depth on a refined slate backdrop."
+        )
+    image_prompt = _ensure_image_prompt_requirements(raw_image_prompt)
+
+    short_name = repo_name.split("/")[-1]
+    default_tags = [language] if language else ["Software Engineering"]
+    eyebrow = str(data.get("template_eyebrow") or "ENGINEERING CASE").strip().upper()[:28]
+    headline = str(data.get("template_headline") or short_name).strip()[:72]
+    subheadline = str(
+        data.get("template_subheadline")
+        or description
+        or f"Arquitetura e engenharia por trás do {short_name}"
+    ).strip()[:120]
+    tags = _as_str_list(data.get("template_tags"), default_tags)[:4]
+
+    return LinkedInPostBundle(
+        post_text=post_text,
+        image_prompt=image_prompt,
+        template_eyebrow=eyebrow,
+        template_headline=headline,
+        template_subheadline=subheadline,
+        template_tags=tags,
+    )
 
 
 def generate_upwork_project(
@@ -261,7 +360,7 @@ def generate_upwork_project(
         gemini_api_key=gemini_api_key,
         groq_api_key=groq_api_key,
     )
-    data = _extract_json_object(raw)
+    data = _extract_json_object(raw, context_label="o projeto Upwork")
 
     default_stack = [language] if language else ["Software Engineering"]
     captions_raw = data.get("image_captions")

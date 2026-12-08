@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import html
 import logging
+import mimetypes
 import os
 import tempfile
 from collections.abc import Iterator
@@ -17,6 +19,7 @@ from playwright.sync_api import sync_playwright
 logger = logging.getLogger(__name__)
 
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
+SQUARE_VIEWPORT = {"width": 1080, "height": 1080}
 ColorScheme = Literal["dark", "light", "no-preference"]
 
 
@@ -28,12 +31,13 @@ class BrowserError(RuntimeError):
 def _chromium_page(
     context_label: str,
     color_scheme: ColorScheme | None = None,
+    viewport: dict[str, int] | None = None,
 ) -> Iterator[Page]:
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             try:
-                context_kwargs: dict = {"viewport": DEFAULT_VIEWPORT}
+                context_kwargs: dict = {"viewport": viewport or DEFAULT_VIEWPORT}
                 if color_scheme is not None:
                     context_kwargs["color_scheme"] = color_scheme
                 context = browser.new_context(**context_kwargs)
@@ -100,37 +104,267 @@ def capture_screenshot(
 
 def capture_github_showcase(
     repo_url: str,
-    overview_path: Path,
-    readme_path: Path,
+    output_dir: Path,
     timeout_ms: int = 30000,
-) -> tuple[Path, Path]:
-    """Captura o repositório no GitHub em tema Dark (overview + README) em 1920x1080."""
-    logger.info("Capturando showcase do GitHub (Dark Mode) via Playwright: %s", repo_url)
+    max_readme_shots: int = 10,
+) -> tuple[Path, list[Path]]:
+    """Captura o repositório no GitHub em tema Dark (overview das pastas + README completo) em 1920x1080."""
+    logger.info("Capturando showcase completo do GitHub (Dark Mode) via Playwright: %s", repo_url)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    for stale_path in [
+        output_dir / "02_github_overview.png",
+        output_dir / "03_github_readme.png",
+        *output_dir.glob("*_github_readme_part*.png"),
+    ]:
+        stale_path.unlink(missing_ok=True)
+
+    overview_path = output_dir / "02_github_overview.png"
+    readme_paths: list[Path] = []
 
     with _chromium_page(repo_url, color_scheme="dark") as page:
-        page.goto(repo_url, wait_until="networkidle", timeout=timeout_ms)
+        page.goto(repo_url, wait_until="load", timeout=timeout_ms)
+        try:
+            page.wait_for_selector("article.markdown-body, #readme", timeout=10000)
+        except PlaywrightTimeoutError:
+            pass
+        page.wait_for_timeout(800)
         page.evaluate(
             """() => {
                 const root = document.documentElement;
                 root.setAttribute('data-color-mode', 'dark');
                 root.setAttribute('data-dark-theme', 'dark');
+                window.scrollTo(0, 0);
             }"""
         )
         page.wait_for_timeout(150)
         _save_screenshot(page, overview_path)
 
-        readme_locator = page.locator("#readme").first
-        if readme_locator.count() > 0:
-            readme_locator.scroll_into_view_if_needed()
-            page.evaluate("window.scrollBy(0, -24)")
-        else:
-            page.evaluate("window.scrollBy(0, 720)")
+        metrics = page.evaluate(
+            """() => {
+                const readmeEl = document.querySelector('#readme, article.markdown-body');
+                const scrollHeight = document.documentElement.scrollHeight;
+                const viewportHeight = window.innerHeight;
+                if (readmeEl) {
+                    const rect = readmeEl.getBoundingClientRect();
+                    return {
+                        readmeTop: Math.max(0, Math.round(window.scrollY + rect.top)),
+                        readmeBottom: Math.round(window.scrollY + rect.bottom),
+                        scrollHeight,
+                        viewportHeight,
+                    };
+                }
+                return {
+                    readmeTop: 720,
+                    readmeBottom: scrollHeight,
+                    scrollHeight,
+                    viewportHeight,
+                };
+            }"""
+        )
 
-        page.wait_for_timeout(300)
-        _save_screenshot(page, readme_path)
+        viewport_height = int(metrics["viewportHeight"]) or DEFAULT_VIEWPORT["height"]
+        scroll_height = int(metrics["scrollHeight"])
+        readme_top = int(metrics["readmeTop"])
+        readme_bottom = int(metrics["readmeBottom"])
 
-    logger.info("Capturas do GitHub salvas em: %s e %s", overview_path, readme_path)
-    return overview_path, readme_path
+        max_scroll = max(0, scroll_height - viewport_height)
+        start_y = min(max(0, readme_top - 64), max_scroll)
+        step = 940
+
+        current_y = start_y
+        part_idx = 1
+        captured_ys: list[int] = []
+
+        while len(readme_paths) < max_readme_shots:
+            target_y = min(current_y, max_scroll)
+            if captured_ys and target_y <= captured_ys[-1]:
+                break
+
+            page.evaluate(f"window.scrollTo(0, {target_y})")
+            page.wait_for_timeout(250)
+
+            file_num = part_idx + 2
+            part_path = output_dir / f"{file_num:02d}_github_readme_part{part_idx}.png"
+            _save_screenshot(page, part_path)
+            readme_paths.append(part_path)
+            captured_ys.append(target_y)
+
+            if target_y >= max_scroll or (target_y + viewport_height) >= readme_bottom:
+                break
+
+            current_y = target_y + step
+            part_idx += 1
+
+    logger.info(
+        "Capturas do GitHub salvas: %s + %d parte(s) do README.",
+        overview_path,
+        len(readme_paths),
+    )
+    return overview_path, readme_paths
+
+
+def render_linkedin_typographic_post(
+    background_path: Path,
+    output_path: Path,
+    repo_name: str,
+    eyebrow: str,
+    headline: str,
+    subheadline: str,
+    tags: list[str],
+) -> Path:
+    """Renderiza template tipográfico 1:1 (1080x1080) sobre uma imagem de fundo via Playwright."""
+    if not background_path.is_file():
+        raise BrowserError(f"Imagem de fundo não encontrada: {background_path}")
+
+    logger.info("Renderizando template tipográfico 1:1 (1080x1080) em: %s", output_path)
+    mime_type, _ = mimetypes.guess_type(background_path.name)
+    resolved_mime = mime_type or "image/png"
+    bg_b64 = base64.b64encode(background_path.read_bytes()).decode("ascii")
+    bg_data_uri = f"data:{resolved_mime};base64,{bg_b64}"
+
+    tags_html = "".join(
+        f'<span class="tag">{html.escape(tag)}</span>' for tag in tags[:4]
+    )
+
+    document = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1080px;
+    height: 1080px;
+    position: relative;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    color: #f8fafc;
+    background-color: #060913;
+    background-image: url("{bg_data_uri}");
+    background-size: cover;
+    background-position: center;
+  }}
+  .scrim {{
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      180deg,
+      rgba(6, 9, 19, 0.62) 0%,
+      rgba(6, 9, 19, 0.08) 36%,
+      rgba(6, 9, 19, 0.78) 70%,
+      rgba(6, 9, 19, 0.95) 100%
+    );
+  }}
+  .content {{
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    padding: 52px 60px 58px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .top-bar {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+  }}
+  .eyebrow-pill {{
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #38bdf8;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    backdrop-filter: blur(10px);
+    padding: 10px 18px;
+    border-radius: 999px;
+  }}
+  .repo-badge {{
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 16px;
+    color: #e2e8f0;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    backdrop-filter: blur(10px);
+    padding: 10px 18px;
+    border-radius: 999px;
+    max-width: 460px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .bottom-block {{
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }}
+  .accent-line {{
+    width: 72px;
+    height: 5px;
+    border-radius: 999px;
+    background: #38bdf8;
+  }}
+  h1 {{
+    font-size: 54px;
+    font-weight: 800;
+    line-height: 1.08;
+    letter-spacing: -0.03em;
+    color: #ffffff;
+    text-shadow: 0 4px 24px rgba(0, 0, 0, 0.45);
+  }}
+  .subheadline {{
+    font-size: 24px;
+    line-height: 1.38;
+    color: #e2e8f0;
+    max-width: 920px;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.5);
+  }}
+  .tags {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 6px;
+  }}
+  .tag {{
+    font-size: 16px;
+    font-weight: 600;
+    color: #e0f2fe;
+    background: rgba(14, 116, 144, 0.42);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    backdrop-filter: blur(8px);
+    padding: 8px 16px;
+    border-radius: 10px;
+  }}
+</style>
+</head>
+<body>
+  <div class="scrim"></div>
+  <div class="content">
+    <div class="top-bar">
+      <span class="eyebrow-pill">{html.escape(eyebrow)}</span>
+      <span class="repo-badge">{html.escape(repo_name)}</span>
+    </div>
+    <div class="bottom-block">
+      <div class="accent-line"></div>
+      <h1>{html.escape(headline)}</h1>
+      <p class="subheadline">{html.escape(subheadline)}</p>
+      <div class="tags">{tags_html}</div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+    with _chromium_page("linkedin_typographic_post", color_scheme="dark", viewport=SQUARE_VIEWPORT) as page:
+        page.set_content(document, wait_until="load")
+        _save_screenshot(page, output_path)
+
+    logger.info("Template tipográfico 1:1 salvo em: %s", output_path)
+    return output_path
 
 
 def render_case_study_cover(
