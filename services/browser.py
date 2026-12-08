@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import html
 import logging
+import os
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page
@@ -14,6 +17,7 @@ from playwright.sync_api import sync_playwright
 logger = logging.getLogger(__name__)
 
 DEFAULT_VIEWPORT = {"width": 1920, "height": 1080}
+ColorScheme = Literal["dark", "light", "no-preference"]
 
 
 class BrowserError(RuntimeError):
@@ -21,12 +25,18 @@ class BrowserError(RuntimeError):
 
 
 @contextmanager
-def _chromium_page(context_label: str) -> Iterator[Page]:
+def _chromium_page(
+    context_label: str,
+    color_scheme: ColorScheme | None = None,
+) -> Iterator[Page]:
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             try:
-                context = browser.new_context(viewport=DEFAULT_VIEWPORT)
+                context_kwargs: dict = {"viewport": DEFAULT_VIEWPORT}
+                if color_scheme is not None:
+                    context_kwargs["color_scheme"] = color_scheme
+                context = browser.new_context(**context_kwargs)
                 yield context.new_page()
             finally:
                 browser.close()
@@ -39,18 +49,50 @@ def _chromium_page(context_label: str) -> Iterator[Page]:
         ) from exc
 
 
+def _save_screenshot(page: Page, output_path: Path) -> Path:
+    """Captura bytes PNG e grava de forma atômica evitando falhas de I/O no Windows."""
+    resolved = output_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    png_bytes = page.screenshot(full_page=False)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(resolved.parent),
+            prefix=f".{resolved.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_file.write(png_bytes)
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            os.replace(tmp_path, resolved)
+        except OSError:
+            if resolved.exists():
+                resolved.chmod(0o666)
+                resolved.unlink()
+            os.replace(tmp_path, resolved)
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise BrowserError(f"Não foi possível salvar screenshot em '{resolved}': {exc}") from exc
+
+    return resolved
+
+
 def capture_screenshot(
     url: str,
     output_path: Path,
     timeout_ms: int = 30000,
 ) -> Path:
     """Abre a URL em Chromium headless (1920x1080), aguarda networkidle e salva screenshot."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     logger.info("Iniciando Chromium headless (1920x1080) para capturar: %s", url)
 
     with _chromium_page(url) as page:
         page.goto(url, wait_until="networkidle", timeout=timeout_ms)
-        page.screenshot(path=str(output_path), full_page=False)
+        _save_screenshot(page, output_path)
 
     logger.info("Screenshot salvo em: %s", output_path)
     return output_path
@@ -62,14 +104,20 @@ def capture_github_showcase(
     readme_path: Path,
     timeout_ms: int = 30000,
 ) -> tuple[Path, Path]:
-    """Captura a visão geral do repositório no GitHub e a seção do README em 1920x1080."""
-    overview_path.parent.mkdir(parents=True, exist_ok=True)
-    readme_path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Capturando showcase do GitHub via Playwright: %s", repo_url)
+    """Captura o repositório no GitHub em tema Dark (overview + README) em 1920x1080."""
+    logger.info("Capturando showcase do GitHub (Dark Mode) via Playwright: %s", repo_url)
 
-    with _chromium_page(repo_url) as page:
+    with _chromium_page(repo_url, color_scheme="dark") as page:
         page.goto(repo_url, wait_until="networkidle", timeout=timeout_ms)
-        page.screenshot(path=str(overview_path), full_page=False)
+        page.evaluate(
+            """() => {
+                const root = document.documentElement;
+                root.setAttribute('data-color-mode', 'dark');
+                root.setAttribute('data-dark-theme', 'dark');
+            }"""
+        )
+        page.wait_for_timeout(150)
+        _save_screenshot(page, overview_path)
 
         readme_locator = page.locator("#readme").first
         if readme_locator.count() > 0:
@@ -79,7 +127,7 @@ def capture_github_showcase(
             page.evaluate("window.scrollBy(0, 720)")
 
         page.wait_for_timeout(300)
-        page.screenshot(path=str(readme_path), full_page=False)
+        _save_screenshot(page, readme_path)
 
     logger.info("Capturas do GitHub salvas em: %s e %s", overview_path, readme_path)
     return overview_path, readme_path
@@ -95,7 +143,6 @@ def render_case_study_cover(
     repo_url: str,
 ) -> Path:
     """Renderiza uma capa executiva de Case Study (1920x1080) via Playwright."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     logger.info("Renderizando capa Case Study (1920x1080) em: %s", output_path)
 
     stack_badges = "".join(
@@ -243,9 +290,9 @@ def render_case_study_cover(
 </body>
 </html>"""
 
-    with _chromium_page("case_study_cover") as page:
+    with _chromium_page("case_study_cover", color_scheme="dark") as page:
         page.set_content(document, wait_until="load")
-        page.screenshot(path=str(output_path), full_page=False)
+        _save_screenshot(page, output_path)
 
     logger.info("Capa Case Study salva em: %s", output_path)
     return output_path
