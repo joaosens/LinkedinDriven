@@ -24,6 +24,7 @@ Regras obrigatórias:
 - Destaque a stack tecnológica e as escolhas de arquitetura presentes no README.
 - Mantenha tom sênior, objetivo e sem clichês de marketing, frases vazias ou excesso de emojis.
 - Use parágrafos curtos para boa leitura no feed do LinkedIn e no máximo 3 a 5 hashtags técnicas no final.
+- Inclua a URL completa do repositório no final do post, imediatamente ANTES das hashtags (sem formatação markdown de link).
 - Responda APENAS com o texto final do post pronto para publicação, sem preâmbulos, comentários extras ou cercas de markdown."""
 
 UPWORK_SYSTEM_PROMPT = """You are a Top-Rated Senior Software & Data Solutions Architect preparing an Upwork Portfolio Project to win high-value freelance clients.
@@ -67,11 +68,18 @@ class UpworkProjectCopy:
     image_captions: dict[str, str]
 
 
-def _build_user_prompt(repo_name: str, homepage: str | None, readme: str) -> str:
+def _build_user_prompt(
+    repo_name: str,
+    homepage: str | None,
+    readme: str,
+    repo_url: str | None = None,
+) -> str:
     trimmed_readme = readme[:MAX_README_CHARS]
     homepage_label = homepage or "Não informada (projeto sem domínio público)"
+    resolved_repo_url = repo_url or f"https://github.com/{repo_name}"
     return (
         f"Repositório: {repo_name}\n"
+        f"URL do repositório: {resolved_repo_url}\n"
         f"URL em produção: {homepage_label}\n\n"
         f"Conteúdo do README.md:\n{trimmed_readme}"
     )
@@ -175,22 +183,60 @@ def _as_str_list(value: object, fallback: list[str]) -> list[str]:
     return fallback
 
 
+def _is_hashtag_line(line: str) -> bool:
+    tokens = line.strip().split()
+    return bool(tokens) and all(tok.startswith("#") and len(tok) > 1 for tok in tokens)
+
+
+def _ensure_repo_link_before_hashtags(post_text: str, repo_url: str) -> str:
+    """Garante que a URL do repositório apareça no final da publicação, antes das hashtags."""
+    clean_url = repo_url.strip().rstrip("/")
+    lines = post_text.strip().splitlines()
+
+    trailing_tags: list[str] = []
+    while lines:
+        stripped = lines[-1].strip()
+        if not stripped:
+            lines.pop()
+            continue
+        if _is_hashtag_line(stripped):
+            trailing_tags.append(lines.pop().strip())
+            continue
+        if clean_url in stripped and len(stripped) <= len(clean_url) + 25:
+            lines.pop()
+            continue
+        break
+
+    trailing_tags.reverse()
+    body = "\n".join(lines).rstrip()
+    body_with_url = f"{body}\n\n{clean_url}" if body else clean_url
+
+    if trailing_tags:
+        tags_block = "\n".join(trailing_tags)
+        return f"{body_with_url}\n\n{tags_block}"
+
+    return body_with_url
+
+
 def generate_linkedin_post(
     repo_name: str,
     homepage: str | None,
     readme: str,
+    repo_url: str | None = None,
     gemini_api_key: str | None = None,
     groq_api_key: str | None = None,
 ) -> str:
     """Gera o texto do post no LinkedIn usando Gemini como primário e Groq como fallback."""
     logger.info("Gerando copy para LinkedIn...")
-    user_prompt = _build_user_prompt(repo_name, homepage, readme)
-    return _call_llm(
+    resolved_repo_url = (repo_url or f"https://github.com/{repo_name}").strip()
+    user_prompt = _build_user_prompt(repo_name, homepage, readme, repo_url=resolved_repo_url)
+    raw_post = _call_llm(
         system_prompt=LINKEDIN_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         gemini_api_key=gemini_api_key,
         groq_api_key=groq_api_key,
     )
+    return _ensure_repo_link_before_hashtags(raw_post, resolved_repo_url)
 
 
 def generate_upwork_project(

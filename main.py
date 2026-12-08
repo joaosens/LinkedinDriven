@@ -289,6 +289,7 @@ def main() -> int:
                 repo_name=repo.full_name,
                 homepage=repo.homepage,
                 readme=repo.readme,
+                repo_url=repo.html_url,
                 gemini_api_key=settings.gemini_api_key,
                 groq_api_key=settings.groq_api_key,
             )
